@@ -56,7 +56,7 @@ namespace PermitCore
                 return new OfflineTokenResult { IsValid = false, Message = "Invalid or corrupt token." };
             }
 
-            if (IsExpired(payload?.ExpiresAt))
+            if (payload == null || payload.Version != 1 || IsExpired(payload.ExpiresAt))
                 return new OfflineTokenResult { IsValid = false, Message = "Token expired.", Payload = payload };
 
             return new OfflineTokenResult { IsValid = true, Message = "Valid.", Payload = payload };
@@ -86,7 +86,7 @@ namespace PermitCore
                 return new GraceCacheResult { IsValid = false, Message = "Invalid or corrupt token." };
             }
 
-            if (IsExpired(payload?.ValidUntil))
+            if (payload == null || payload.Version != 1 || IsExpired(payload.ValidUntil))
                 return new GraceCacheResult { IsValid = false, Message = "Grace period expired.", Payload = payload };
 
             return new GraceCacheResult { IsValid = true, Message = "Valid.", Payload = payload };
@@ -190,12 +190,12 @@ namespace PermitCore
 
         private static bool IsExpired(string iso8601)
         {
-            if (string.IsNullOrEmpty(iso8601)) return false;
+            if (string.IsNullOrEmpty(iso8601)) return true;
             if (!DateTime.TryParse(iso8601, System.Globalization.CultureInfo.InvariantCulture,
                     System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal,
                     out var dt))
-                return false;
-            return dt < DateTime.UtcNow;
+                return true;
+            return dt <= DateTime.UtcNow;
         }
 
         internal static byte[] Base64UrlDecode(string s)

@@ -20,13 +20,16 @@ namespace PermitCore
         private readonly bool _enableCache;
         private readonly string _cacheDirectory;
         private readonly int _timeoutSeconds;
+        private readonly string[] _trustedPublicKeys;
+        private readonly string _deviceId;
+        private readonly int _maxRetries;
 
         /// <param name="baseUrl">Your PermitCore API base URL, e.g. "https://api.permitcore.dev".</param>
         /// <param name="transport">HTTP transport. Defaults to <see cref="UnityWebRequestTransport"/>
         /// when null — pass a custom <see cref="IPermitCoreTransport"/> only for testing outside Unity.</param>
         /// <param name="enableOfflineCache">Cache a signed grace-cache token to local disk so
         /// Validate/Activate can fall back to a cryptographically-verified last-known-good result
-        /// when the server is unreachable. Default true.</param>
+        /// when the server is unreachable. Requires independently configured trustedPublicKeys.</param>
         /// <param name="cacheDirectory">Where the offline cache and HWID seed files are written.
         /// Defaults to the system temp directory — pass Application.persistentDataPath from Unity
         /// for the idiomatic, per-app-safe location.</param>
@@ -35,13 +38,21 @@ namespace PermitCore
             IPermitCoreTransport transport = null,
             bool enableOfflineCache = true,
             string cacheDirectory = null,
-            int timeoutSeconds = 10)
+            int timeoutSeconds = 10,
+            string[] trustedPublicKeys = null,
+            string deviceId = null,
+            int maxRetries = 2)
         {
+            if (timeoutSeconds <= 0) throw new ArgumentOutOfRangeException(nameof(timeoutSeconds));
+            if (maxRetries < 0 || maxRetries > 5) throw new ArgumentOutOfRangeException(nameof(maxRetries));
+            _maxRetries = maxRetries;
             _baseUrl = (baseUrl ?? string.Empty).TrimEnd('/');
             _transport = transport ?? CreateDefaultTransport();
             _enableCache = enableOfflineCache;
             _cacheDirectory = cacheDirectory ?? Path.GetTempPath();
             _timeoutSeconds = timeoutSeconds;
+            _trustedPublicKeys = trustedPublicKeys == null ? new string[0] : (string[])trustedPublicKeys.Clone();
+            _deviceId = deviceId;
         }
 
         // Only this one seam is conditionally compiled — everywhere else in this file is plain,
@@ -80,12 +91,15 @@ namespace PermitCore
             if (!string.IsNullOrEmpty(version)) body["version"] = version;
             if (!string.IsNullOrEmpty(expectedProductId)) body["expectedProductId"] = expectedProductId;
 
+            if (_enableCache && _trustedPublicKeys.Length > 0) body["deviceId"] = EffectiveDeviceId();
             var resp = await PostAsync("api/v1/validate", body);
-            if (!resp.Success)
-                return LoadCache(licenseKey) ?? OfflineUnreachable();
+            if (resp.StatusCode >= 300 && resp.StatusCode < 500) return RejectedLicense(resp);
+            if (!resp.Success && resp.StatusCode >= 200 && resp.StatusCode < 300) return InvalidLicenseResponse();
+            if (!resp.Success || resp.StatusCode >= 500)
+                return LoadCache(licenseKey, EffectiveDeviceId(), expectedProductId) ?? OfflineUnreachable();
 
             var result = ParseLicenseResult(resp.Body);
-            if (result.IsValid) await SaveCacheAsync(licenseKey, result);
+            if (result.IsValid) await SaveCacheAsync(licenseKey, result, EffectiveDeviceId(), expectedProductId);
             return result;
         }
 
@@ -95,13 +109,18 @@ namespace PermitCore
         /// meaning as Validate's.</summary>
         public async Task<LicenseResult> ActivateAsync(string licenseKey, string deviceId = null, string deviceName = null, string version = null, string expectedProductId = null)
         {
-            string hwid = string.IsNullOrEmpty(deviceId) ? GetHardwareId() : deviceId;
+            string hwid = EffectiveDeviceId(deviceId);
 
             var nonceResp = await GetAsync("api/v1/nonce");
-            if (!nonceResp.Success)
-                return LoadCache(licenseKey) ?? OfflineUnreachable(); // [S-Continuity]
+            if (nonceResp.StatusCode >= 300 && nonceResp.StatusCode < 500) return RejectedLicense(nonceResp);
+            if (!nonceResp.Success && nonceResp.StatusCode >= 200 && nonceResp.StatusCode < 300) return InvalidLicenseResponse();
+            if (!nonceResp.Success || nonceResp.StatusCode >= 500)
+                return LoadCache(licenseKey, hwid, expectedProductId, true) ?? OfflineUnreachable(); // [S-Continuity]
 
-            string nonce = Json.GetString(Json.Parse(nonceResp.Body) as Dictionary<string, object>, "nonce");
+            string nonce;
+            try { nonce = Json.GetString(Json.Parse(nonceResp.Body) as Dictionary<string, object>, "nonce"); }
+            catch { return InvalidLicenseResponse(); }
+            if (string.IsNullOrWhiteSpace(nonce)) return InvalidLicenseResponse();
 
             var body = new Dictionary<string, object> { ["licenseKey"] = licenseKey, ["deviceId"] = hwid, ["nonce"] = nonce };
             if (!string.IsNullOrEmpty(deviceName)) body["deviceName"] = deviceName;
@@ -109,11 +128,13 @@ namespace PermitCore
             if (!string.IsNullOrEmpty(expectedProductId)) body["expectedProductId"] = expectedProductId;
 
             var resp = await PostAsync("api/v1/activate", body);
-            if (!resp.Success)
-                return LoadCache(licenseKey) ?? OfflineUnreachable();
+            if (resp.StatusCode >= 300 && resp.StatusCode < 500) return RejectedLicense(resp);
+            if (!resp.Success && resp.StatusCode >= 200 && resp.StatusCode < 300) return InvalidLicenseResponse();
+            if (!resp.Success || resp.StatusCode >= 500)
+                return LoadCache(licenseKey, hwid, expectedProductId, true) ?? OfflineUnreachable();
 
             var result = ParseLicenseResult(resp.Body);
-            if (result.IsValid) await SaveCacheAsync(licenseKey, result);
+            if (result.IsValid) await SaveCacheAsync(licenseKey, result, hwid, expectedProductId, true);
             return result;
         }
 
@@ -132,42 +153,69 @@ namespace PermitCore
             };
             if (meta != null) body["meta"] = meta;
 
-            var resp = await PostAsync("api/v1/meter", body);
-            if (!resp.Success) return false;
-            var data = Json.Parse(resp.Body) as Dictionary<string, object>;
-            return Json.GetBool(data, "recorded");
+            try {
+                var resp = await PostAsync("api/v1/meter", body);
+                if (!resp.Success) return false;
+                var data = Json.Parse(resp.Body) as Dictionary<string, object>;
+                return data != null && data.TryGetValue("recorded", out var recorded) && recorded is bool value && value;
+            } catch { return false; }
         }
 
         // ── Floating licenses ────────────────────────────────────────────────────────────────
 
-        public async Task<FloatingSession> CheckoutAsync(string licenseKey, string deviceId = null, string deviceName = null)
+        public Task<FloatingSession> CheckoutAsync(string licenseKey, string deviceId = null, string deviceName = null)
         {
-            string hwid = string.IsNullOrEmpty(deviceId) ? GetHardwareId() : deviceId;
-            var body = new Dictionary<string, object> { ["licenseKey"] = licenseKey, ["deviceId"] = hwid };
+            var body = new Dictionary<string, object> { ["licenseKey"] = licenseKey, ["deviceId"] = string.IsNullOrEmpty(deviceId) ? GetHardwareId() : deviceId };
             if (!string.IsNullOrEmpty(deviceName)) body["deviceName"] = deviceName;
-
-            var resp = await PostAsync("api/v1/float/checkout", body);
-            if (!resp.Success) return new FloatingSession { Success = false, Message = "Cannot reach license server." };
-            return FloatingSession.FromJson(Json.Parse(resp.Body) as Dictionary<string, object>);
+            return FloatingRequestAsync("checkout", body);
         }
 
-        /// <summary>Keeps a floating session alive. Call every 4-5 minutes.</summary>
-        public async Task<FloatingSession> HeartbeatAsync(string sessionToken)
+        public Task<FloatingSession> HeartbeatAsync(string sessionToken)
+            => FloatingRequestAsync("heartbeat", new Dictionary<string, object> { ["sessionToken"] = sessionToken });
+
+        // Portal OTP/account requirements remain authoritative. This is key-only removal.
+        public async Task<bool> DeactivateAsync(string tenantSlug, string licenseKey, string activationId)
         {
-            var resp = await PostAsync("api/v1/float/heartbeat", new Dictionary<string, object> { ["sessionToken"] = sessionToken });
-            if (!resp.Success) return new FloatingSession { Success = false, Message = "Cannot reach license server." };
-            return FloatingSession.FromJson(Json.Parse(resp.Body) as Dictionary<string, object>);
+            try { File.Delete(CachePath(licenseKey)); } catch { }
+            try {
+                var response = await PostAsync("api/v1/portal/" + Uri.EscapeDataString(tenantSlug) + "/deactivate",
+                    new Dictionary<string, object> { ["licenseKey"] = licenseKey, ["activationId"] = activationId });
+                return response.Success && response.StatusCode == 204;
+            } catch { return false; }
         }
 
-        /// <summary>Releases a floating seat. Best-effort — failures are swallowed, matching
-        /// every other PermitCore SDK's checkin() (a failed release on shutdown must never block it).</summary>
-        public async Task CheckinAsync(string sessionToken)
+        public async Task<bool> TryCheckinAsync(string sessionToken)
         {
-            try
-            {
-                await PostAsync("api/v1/float/checkin", new Dictionary<string, object> { ["sessionToken"] = sessionToken });
-            }
-            catch { /* best-effort */ }
+            try {
+                var response = await PostAsync("api/v1/float/checkin", new Dictionary<string, object> { ["sessionToken"] = sessionToken });
+                return response.Success && response.StatusCode == 204;
+            } catch { return false; }
+        }
+
+        public async Task CheckinAsync(string sessionToken) { await TryCheckinAsync(sessionToken); }
+
+        private static FloatingSession FloatingFailure() => new FloatingSession {
+            ErrorCode = "RequestFailed", Message = "Cannot complete floating request.", Success = false
+        };
+
+        private async Task<FloatingSession> FloatingRequestAsync(string operation, Dictionary<string, object> body)
+        {
+            try {
+                var response = await PostAsync("api/v1/float/" + operation, body);
+                if (!response.Success) return FloatingFailure();
+                var data = Json.Parse(response.Body) as Dictionary<string, object>;
+                if (data == null || !data.TryGetValue("success", out var success) || !(success is bool)) return FloatingFailure();
+                foreach (var field in new[] { "sessionToken", "expiresAt", "message", "errorCode" })
+                    if (data.TryGetValue(field, out var value) && value != null && !(value is string)) return FloatingFailure();
+                var result = FloatingSession.FromJson(data);
+                if (!result.Success) {
+                    result.SessionToken = null; result.ExpiresAt = null;
+                    if (string.IsNullOrEmpty(result.ErrorCode)) result.ErrorCode = "FloatingDenied";
+                    return result;
+                }
+                if (string.IsNullOrWhiteSpace(result.SessionToken) || string.IsNullOrWhiteSpace(result.ExpiresAt)) return FloatingFailure();
+                result.ErrorCode = null; return result;
+            } catch { return FloatingFailure(); }
         }
 
         // ── Offline tokens (pure local verification — see OfflineVerification) ─────────────────
@@ -178,54 +226,47 @@ namespace PermitCore
         public static GraceCacheResult VerifyGraceCacheToken(string token, string publicKeyBase64Spki)
             => OfflineVerification.VerifyGraceCacheToken(token, publicKeyBase64Spki);
 
-        /// <summary>Verifies an offline token, checks it was issued for this device, and — on
-        /// success — persists the verified payload to local disk so ValidateOffline can be
-        /// called later without needing the original token again.</summary>
-        public OfflineTokenResult ActivateOffline(string token, string publicKeyBase64Spki, string deviceId)
+        /// <summary>Verify configured trust and persist only the original signed token.</summary>
+        public OfflineTokenResult ActivateOffline(string token, string deviceId = null, string expectedProductId = null)
         {
-            var result = OfflineVerification.VerifyOfflineToken(token, publicKeyBase64Spki);
-            if (!result.IsValid || result.Payload == null) return result;
-
-            if (!string.Equals(result.Payload.DeviceId ?? "", deviceId ?? "", StringComparison.OrdinalIgnoreCase))
-                return new OfflineTokenResult { IsValid = false, Message = "Token was issued for a different device.", Payload = result.Payload };
-
-            try
+            var id = EffectiveDeviceId(deviceId);
+            var result = TrustedOfflineToken(token, id, expectedProductId);
+            if (result.IsValid && _enableCache)
             {
-                string json = Json.Serialize(result.Payload.ToJson());
-                File.WriteAllText(OfflineCachePath(deviceId), json);
+                try
+                {
+                    Directory.CreateDirectory(_cacheDirectory);
+                    File.WriteAllText(OfflineCachePath(id), Json.Serialize(new Dictionary<string, object> { ["token"] = token }));
+                }
+                catch { /* Disk failure does not invalidate a verified token. */ }
             }
-            catch { /* cache failure must never block a successful verification */ }
-
             return result;
         }
 
-        /// <summary>Reads the locally persisted offline-activation result (from a prior
-        /// ActivateOffline call). No network call, no token needed.</summary>
-        public OfflineTokenResult ValidateOffline(string deviceId)
+        /// <summary>Re-verify the original token and context on every read.</summary>
+        public OfflineTokenResult ValidateOffline(string deviceId = null, string expectedProductId = null)
         {
+            if (!_enableCache) return new OfflineTokenResult { Message = "Offline caching is disabled." };
             try
             {
-                string path = OfflineCachePath(deviceId);
-                if (!File.Exists(path)) return new OfflineTokenResult { IsValid = false, Message = "No local offline activation found." };
-
-                var payload = OfflineTokenPayload.FromJson(Json.Parse(File.ReadAllText(path)) as Dictionary<string, object>);
-                if (payload == null) return new OfflineTokenResult { IsValid = false, Message = "Corrupt local offline activation." };
-
-                if (!string.Equals(payload.DeviceId ?? "", deviceId ?? "", StringComparison.OrdinalIgnoreCase))
-                    return new OfflineTokenResult { IsValid = false, Message = "Device mismatch.", Payload = payload };
-
-                if (!string.IsNullOrEmpty(payload.ExpiresAt) &&
-                    DateTime.TryParse(payload.ExpiresAt, System.Globalization.CultureInfo.InvariantCulture,
-                        System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var exp) &&
-                    exp < DateTime.UtcNow)
-                    return new OfflineTokenResult { IsValid = false, Message = "Offline activation expired.", Payload = payload };
-
-                return new OfflineTokenResult { IsValid = true, Message = "Valid (offline).", Payload = payload };
+                var id = EffectiveDeviceId(deviceId);
+                var entry = Json.Parse(File.ReadAllText(OfflineCachePath(id))) as Dictionary<string, object>;
+                return TrustedOfflineToken(Json.GetString(entry, "token"), id, expectedProductId);
             }
-            catch
+            catch { return new OfflineTokenResult { Message = "No trusted offline activation found." }; }
+        }
+
+        private OfflineTokenResult TrustedOfflineToken(string token, string deviceId, string expectedProductId)
+        {
+            foreach (var pin in _trustedPublicKeys)
             {
-                return new OfflineTokenResult { IsValid = false, Message = "Corrupt local offline activation." };
+                var result = VerifyOfflineToken(token, pin);
+                var p = result.Payload;
+                if (result.IsValid && p != null && !string.IsNullOrWhiteSpace(p.DeviceId) &&
+                    string.Equals(p.DeviceId.Trim(), deviceId, StringComparison.OrdinalIgnoreCase) &&
+                    (string.IsNullOrEmpty(expectedProductId) || string.Equals(p.ProductId, expectedProductId, StringComparison.OrdinalIgnoreCase))) return result;
             }
+            return new OfflineTokenResult { Message = "Offline token trust or context check failed." };
         }
 
         /// <summary>Asks the server to verify a token AND check its revocation status. Requires
@@ -240,96 +281,119 @@ namespace PermitCore
 
         // ── HTTP helpers ─────────────────────────────────────────────────────────────────────
 
-        private Task<TransportResponse> GetAsync(string path) => _transport.GetAsync($"{_baseUrl}/{path}", _timeoutSeconds);
+        private Task<TransportResponse> GetAsync(string path) => SendAsync(path, null);
+        private Task<TransportResponse> PostAsync(string path, Dictionary<string, object> body) => SendAsync(path, Json.Serialize(body));
 
-        private Task<TransportResponse> PostAsync(string path, Dictionary<string, object> body)
-            => _transport.PostAsync($"{_baseUrl}/{path}", Json.Serialize(body), _timeoutSeconds);
+        private async Task<TransportResponse> SendAsync(string path, string body)
+        {
+            var safe = body == null && (path == "api/v1/nonce" || path.EndsWith("/public-key", StringComparison.Ordinal)) ||
+                body != null && (path == "api/v1/validate" || path == "api/v1/float/heartbeat");
+            for (var attempt = 0; ; attempt++)
+            {
+                TransportResponse response;
+                try
+                {
+                    response = HttpResult(body == null
+                        ? await _transport.GetAsync($"{_baseUrl}/{path}", _timeoutSeconds)
+                        : await _transport.PostAsync($"{_baseUrl}/{path}", body, _timeoutSeconds));
+                }
+                catch { response = new TransportResponse(false, 0, "Cannot reach license server."); }
+                if (!safe || attempt >= _maxRetries || !(response.StatusCode == 0 || response.StatusCode >= 500)) return response;
+                await Task.Delay(Math.Min(250 * (1 << attempt), 2000));
+            }
+        }
+
+        private static TransportResponse HttpResult(TransportResponse response) => response.StatusCode >= 300
+            ? new TransportResponse(false, response.StatusCode, response.Body) : response;
+
+        private static LicenseResult InvalidLicenseResponse() => new LicenseResult
+            { ErrorCode = "InvalidResponse", Message = "Invalid response from server." };
 
         private static LicenseResult ParseLicenseResult(string json)
         {
-            try { return LicenseResult.FromJson(Json.Parse(json) as Dictionary<string, object>); }
-            catch { return new LicenseResult { IsValid = false, Message = "Invalid response from server." }; }
+            try
+            {
+                var data = Json.Parse(json) as Dictionary<string, object>;
+                if (data == null || !data.TryGetValue("isValid", out var valid) || !(valid is bool) ||
+                    (data.TryGetValue("errorCode", out var code) && code != null && !(code is string))) return InvalidLicenseResponse();
+                var result = LicenseResult.FromJson(data);
+                result.IsOffline = false;
+                if (!result.IsValid) result.OfflineCacheToken = null;
+                return result;
+            }
+            catch { return InvalidLicenseResponse(); }
+        }
+
+        private static LicenseResult RejectedLicense(TransportResponse response)
+        {
+            LicenseResult result;
+            try { result = LicenseResult.FromJson(Json.Parse(response.Body) as Dictionary<string, object>); }
+            catch { result = new LicenseResult(); }
+            result.IsValid = false;
+            result.IsOffline = false;
+            result.OfflineCacheToken = null;
+            if (string.IsNullOrEmpty(result.ErrorCode)) result.ErrorCode = "HttpError";
+            if (string.IsNullOrEmpty(result.Message)) result.Message = $"HTTP {response.StatusCode}.";
+            return result;
         }
 
         private static LicenseResult OfflineUnreachable() =>
-            new() { IsValid = false, Message = "Cannot reach license server.", IsOffline = true };
+            new() { IsValid = false, Message = "Cannot reach license server.", ErrorCode = "RequestFailed", IsOffline = true };
 
         // ── Offline grace cache (pc_grace_v1) — save on success, load on network failure ───────
 
-        // Awaited by ValidateAsync/ActivateAsync before they return — must complete (or fail
-        // silently) before the caller sees the result, otherwise an immediate offline fallback
-        // check (e.g. this SDK's own tests, or an app that validates once then immediately drops
-        // network) could race against a cache write that hasn't landed yet. Caching itself stays
-        // best-effort: any failure here is swallowed, never surfaced to the caller.
-        private async Task SaveCacheAsync(string licenseKey, LicenseResult result)
+        private string EffectiveDeviceId(string deviceId = null) =>
+            (string.IsNullOrWhiteSpace(deviceId) ? (string.IsNullOrWhiteSpace(_deviceId) ? GetHardwareId() : _deviceId) : deviceId).Trim().ToLowerInvariant();
+
+        private GraceCachePayload TrustedGraceToken(string token, string licenseKey, string deviceId, string expectedProductId, bool activation)
         {
-            if (!_enableCache || string.IsNullOrEmpty(result.OfflineCacheToken)) return;
-
-            string tenantSlug = ExtractUnverifiedTenantSlug(result.OfflineCacheToken);
-            if (string.IsNullOrEmpty(tenantSlug)) return;
-
-            try
+            foreach (var pin in _trustedPublicKeys)
             {
-                var pkResp = await GetAsync($"api/v1/{Uri.EscapeDataString(tenantSlug)}/public-key");
-                if (!pkResp.Success) return;
-                string publicKey = Json.GetString(Json.Parse(pkResp.Body) as Dictionary<string, object>, "publicKey");
-                if (string.IsNullOrEmpty(publicKey)) return;
-
-                var check = OfflineVerification.VerifyGraceCacheToken(result.OfflineCacheToken, publicKey);
-                if (!check.IsValid) return;
-
-                var entry = new Dictionary<string, object> { ["token"] = result.OfflineCacheToken, ["public_key"] = publicKey };
-                File.WriteAllText(CachePath(licenseKey), Json.Serialize(entry));
+                var result = VerifyGraceCacheToken(token, pin);
+                var p = result.Payload;
+                if (!result.IsValid || p == null || !p.IsValid || p.LicenseKeySha256 != HardwareId.HashRawId(licenseKey) ||
+                    string.IsNullOrEmpty(p.ProductId) ||
+                    (!string.IsNullOrEmpty(expectedProductId) && !string.Equals(p.ProductId, expectedProductId, StringComparison.OrdinalIgnoreCase)) ||
+                    (p.DeviceId != null && !string.Equals(p.DeviceId.Trim(), deviceId, StringComparison.OrdinalIgnoreCase)) ||
+                    ((activation || p.NodeLocked != false) && (p.DeviceActivated != true || string.IsNullOrWhiteSpace(p.DeviceId)))) continue;
+                return p;
             }
-            catch { /* cache failure must never block the normal online flow */ }
+            return null;
         }
 
-        private LicenseResult LoadCache(string licenseKey)
+        private Task SaveCacheAsync(string licenseKey, LicenseResult result, string deviceId, string expectedProductId, bool activation = false)
+        {
+            if (!_enableCache || string.IsNullOrEmpty(result.OfflineCacheToken)) return Task.CompletedTask;
+            try
+            {
+                if (TrustedGraceToken(result.OfflineCacheToken, licenseKey, deviceId, expectedProductId, activation) == null) return Task.CompletedTask;
+                Directory.CreateDirectory(_cacheDirectory);
+                File.WriteAllText(CachePath(licenseKey), Json.Serialize(new Dictionary<string, object> { ["token"] = result.OfflineCacheToken }));
+            }
+            catch { /* Cache failure never blocks the online response. */ }
+            return Task.CompletedTask;
+        }
+
+        private LicenseResult LoadCache(string licenseKey, string deviceId, string expectedProductId, bool activation = false)
         {
             if (!_enableCache) return null;
             try
             {
-                string path = CachePath(licenseKey);
-                if (!File.Exists(path)) return null;
-
-                var entry = Json.Parse(File.ReadAllText(path)) as Dictionary<string, object>;
-                string token = Json.GetString(entry, "token");
-                string publicKey = Json.GetString(entry, "public_key");
-                if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(publicKey)) return null;
-
-                var check = OfflineVerification.VerifyGraceCacheToken(token, publicKey);
-                if (!check.IsValid || check.Payload == null) return null;
-
-                var p = check.Payload;
+                var entry = Json.Parse(File.ReadAllText(CachePath(licenseKey))) as Dictionary<string, object>;
+                var p = TrustedGraceToken(Json.GetString(entry, "token"), licenseKey, deviceId, expectedProductId, activation);
+                if (p == null) return null;
                 return new LicenseResult
                 {
-                    IsValid = p.IsValid,
-                    ProductName = p.ProductName,
-                    RemainingActivations = p.RemainingActivations,
-                    ExpiresAt = p.ExpiresAt,
-                    Features = p.Features,
-                    IsOffline = true,
+                    IsValid = true, ProductId = p.ProductId, NodeLocked = p.NodeLocked == true,
+                    ProductName = p.ProductName, RemainingActivations = p.RemainingActivations,
+                    ExpiresAt = p.ExpiresAt, Features = p.Features, IsOffline = true,
                     Message = $"Offline mode — valid until {p.ValidUntil} (cryptographically verified)",
                 };
             }
             catch { return null; }
         }
 
-        private static string ExtractUnverifiedTenantSlug(string token)
-        {
-            var parts = (token ?? "").Split('.');
-            if (parts.Length != 3 || parts[0] != "pc_grace_v1") return null;
-            try
-            {
-                string json = System.Text.Encoding.UTF8.GetString(OfflineVerification.Base64UrlDecode(parts[1]));
-                return Json.GetString(Json.Parse(json) as Dictionary<string, object>, "tenantSlug");
-            }
-            catch { return null; }
-        }
-
-        private string CachePath(string licenseKey) => Path.Combine(_cacheDirectory, ".permitcore_cache_" + ShortHash(licenseKey));
-        private string OfflineCachePath(string deviceId) => Path.Combine(_cacheDirectory, ".permitcore_offline_" + ShortHash(deviceId));
-
-        private static string ShortHash(string s) => HardwareId.HashRawId(s).Substring(0, 16);
+        private string CachePath(string licenseKey) => Path.Combine(_cacheDirectory, ".permitcore_cache_v2_" + HardwareId.HashRawId(licenseKey));
+        private string OfflineCachePath(string deviceId) => Path.Combine(_cacheDirectory, ".permitcore_offline_v2_" + HardwareId.HashRawId(deviceId));
     }
 }

@@ -6,7 +6,7 @@ namespace PermitCore
     /// HTTP transport abstraction — the ONLY seam between PermitCoreClient's portable core logic
     /// (request building, JSON parsing, crypto) and the actual network call. Shipped default is
     /// <see cref="UnityWebRequestTransport"/> (uses UnityEngine.Networking, works on every Unity
-    /// platform including WebGL, unlike System.Net.Http.HttpClient). Swappable via the
+    /// platform including WebGL on Unity 2021.3+, unlike System.Net.Http.HttpClient). Swappable via the
     /// PermitCoreClient constructor — this is also what lets this SDK's own test suite exercise
     /// every method against a real HTTP client outside the Unity Editor (no Editor/license
     /// available in an automated environment), proving the request/response logic is correct
@@ -20,7 +20,7 @@ namespace PermitCore
 
     public readonly struct TransportResponse
     {
-        public readonly bool Success; // false on network-level failure (no response at all)
+        public readonly bool Success; // false on network/body failure; StatusCode preserves any received headers
         public readonly long StatusCode;
         public readonly string Body;
 

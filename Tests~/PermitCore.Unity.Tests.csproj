@@ -2,6 +2,8 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <SdkTestVectorsDir>..\..\test-vectors</SdkTestVectorsDir>
+    <SdkTestVectorsDir Condition="Exists('test-vectors\vectors.json')">test-vectors</SdkTestVectorsDir>
     <Nullable>disable</Nullable>
     <IsPackable>false</IsPackable>
     <!-- Compiles the SDK's portable core (everything except UnityWebRequestTransport.cs, which
@@ -29,7 +31,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="..\..\test-vectors\vectors.json" Link="test-vectors\vectors.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(SdkTestVectorsDir)\vectors.json" Link="test-vectors\vectors.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(SdkTestVectorsDir)\http-contract.json" Link="test-vectors\http-contract.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="fixture.json" CopyToOutputDirectory="PreserveNewest" Condition="Exists('fixture.json')" />
   </ItemGroup>
 

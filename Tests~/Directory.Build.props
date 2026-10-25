@@ -1,0 +1,31 @@
+<Project>
+
+  <!--
+    [Phase 4 / dependency remediation] Generates packages.lock.json per project, pinning the
+    full resolved dependency graph (including transitive packages), not just the direct
+    versions in Directory.Packages.props. `dotnet restore` fails if the lock file and the
+    resolved graph diverge (e.g. a floating range that moved) instead of silently picking up a
+    new transitive version. Deliberately bumping a version afterward requires restoring with
+    the force evaluate flag to regenerate the lock file.
+  -->
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+
+  <!--
+    [security audit 2026-07-26] NuGetAudit (built into the SDK since .NET 8) already reports
+    known-vulnerable packages as NU1901 (low) / NU1902 (moderate) / NU1903 (high) / NU1904
+    (critical) restore warnings — confirmed via a real `dotnet restore` (AngleSharp 1.3.0 →
+    NU1902, System.Security.Cryptography.Xml 9.0.14 → seven NU1903s), but a warning alone doesn't
+    fail CI, so a known-vulnerable package could sit in the lock file indefinitely unnoticed.
+    Treating moderate+ as errors turns that into a real gate — both flagged packages were bumped
+    to their patched versions in this same change (see Directory.Packages.props), so this doesn't
+    newly break any current build. NU1901 (low) is left as a warning only; low-severity advisories
+    are common enough in transitive dependencies that erroring on them would be too noisy to act
+    on individually.
+  -->
+  <PropertyGroup>
+    <WarningsAsErrors>$(WarningsAsErrors);NU1902;NU1903;NU1904</WarningsAsErrors>
+  </PropertyGroup>
+
+</Project>

@@ -88,6 +88,7 @@ namespace PermitCore
         public string SessionToken;
         public string ExpiresAt;
         public string Message;
+        public string ErrorCode;
 
         internal static FloatingSession FromJson(Dictionary<string, object> d)
         {
@@ -98,6 +99,7 @@ namespace PermitCore
                 SessionToken = Json.GetString(d, "sessionToken"),
                 ExpiresAt = Json.GetString(d, "expiresAt"),
                 Message = Json.GetString(d, "message"),
+                ErrorCode = Json.GetString(d, "errorCode"),
             };
         }
     }
@@ -115,6 +117,7 @@ namespace PermitCore
         public string TenantId;
         public string LicenseId;
         public string LicenseKeyHash;
+        public string ProductId;
         public string DeviceId;
         public string DeviceName;
         public string ProductName;
@@ -127,13 +130,14 @@ namespace PermitCore
             if (d == null) return null;
             return new OfflineTokenPayload
             {
-                Version = Json.GetInt(d, "version") ?? 1,
+                Version = Json.GetInt(d, "version") ?? 0,
                 TokenId = Json.GetString(d, "tokenId"),
                 TenantSlug = Json.GetString(d, "tenantSlug"),
                 Kid = Json.GetString(d, "kid"),
                 TenantId = Json.GetString(d, "tenantId"),
                 LicenseId = Json.GetString(d, "licenseId"),
                 LicenseKeyHash = Json.GetString(d, "licenseKeyHash"),
+                ProductId = Json.GetString(d, "productId"),
                 DeviceId = Json.GetString(d, "deviceId"),
                 DeviceName = Json.GetString(d, "deviceName"),
                 ProductName = Json.GetString(d, "productName"),
@@ -152,6 +156,7 @@ namespace PermitCore
             ["tenantId"] = TenantId,
             ["licenseId"] = LicenseId,
             ["licenseKeyHash"] = LicenseKeyHash,
+            ["productId"] = ProductId,
             ["deviceId"] = DeviceId,
             ["deviceName"] = DeviceName,
             ["productName"] = ProductName,
@@ -171,10 +176,14 @@ namespace PermitCore
     /// <summary>Decoded, verified payload of a pc_grace_v1 offline grace-cache token.</summary>
     public class GraceCachePayload
     {
+        public string LicenseKeySha256;
+        public bool? DeviceActivated;
+        public bool? NodeLocked;
         public int Version;
         public string TenantSlug;
         public string Kid;
         public string LicenseKeyHash;
+        public string ProductId;
         public string DeviceId;
         public bool IsValid;
         public string ProductName;
@@ -189,10 +198,14 @@ namespace PermitCore
             if (d == null) return null;
             return new GraceCachePayload
             {
-                Version = Json.GetInt(d, "version") ?? 1,
+                LicenseKeySha256 = Json.GetString(d, "licenseKeySha256"),
+                DeviceActivated = d.TryGetValue("deviceActivated", out var active) && active is bool ? (bool?)active : null,
+                NodeLocked = d.TryGetValue("nodeLocked", out var locked) && locked is bool ? (bool?)locked : null,
+                Version = Json.GetInt(d, "version") ?? 0,
                 TenantSlug = Json.GetString(d, "tenantSlug"),
                 Kid = Json.GetString(d, "kid"),
                 LicenseKeyHash = Json.GetString(d, "licenseKeyHash"),
+                ProductId = Json.GetString(d, "productId"),
                 DeviceId = Json.GetString(d, "deviceId"),
                 IsValid = Json.GetBool(d, "isValid"),
                 ProductName = Json.GetString(d, "productName"),

@@ -30,7 +30,12 @@ namespace PermitCore
 
         private static Task<TransportResponse> SendAsync(UnityWebRequest req, int timeoutSeconds)
         {
+#if UNITY_WEBGL && !UNITY_2021_3_OR_NEWER
+            req.Dispose();
+            return Task.FromResult(new TransportResponse(false, 0, "WebGL requires Unity 2021.3 or later for redirect protection."));
+#endif
             req.timeout = timeoutSeconds;
+            req.redirectLimit = 0;
             if (req.downloadHandler == null) req.downloadHandler = new DownloadHandlerBuffer();
             req.SetRequestHeader("User-Agent", "PermitCore-Unity/1.0");
 
@@ -46,9 +51,9 @@ namespace PermitCore
 #else
                     bool networkOrProtocolError = req.isNetworkError || req.isHttpError && req.responseCode == 0;
 #endif
-                    if (networkOrProtocolError && req.responseCode == 0)
+                    if (networkOrProtocolError)
                     {
-                        tcs.SetResult(new TransportResponse(false, 0, req.error));
+                        tcs.SetResult(new TransportResponse(false, req.responseCode, req.error));
                     }
                     else
                     {
