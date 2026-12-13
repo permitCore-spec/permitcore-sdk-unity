@@ -138,6 +138,83 @@ namespace PermitCore
             return result;
         }
 
+        // Online-only prepaid credits. Consume belongs on a backend/dedicated server.
+        public Task<CreditResult> GetCreditBalanceAsync(string licenseKey) =>
+            CreditRequestAsync("api/v1/credits/balance?licenseKey=" + Uri.EscapeDataString(licenseKey), null, null);
+
+        public Task<CreditResult> ConsumeCreditsAsync(string licenseKey, long amount, string idempotencyKey, string apiKey, string reason = null)
+        {
+            if (string.IsNullOrWhiteSpace(apiKey) || apiKey.Contains("\r") || apiKey.Contains("\n"))
+                return Task.FromResult(CreditResult.Failure("invalid_request"));
+            var body = new Dictionary<string, object> { ["licenseKey"] = licenseKey, ["amount"] = amount, ["idempotencyKey"] = idempotencyKey };
+            if (reason != null) body["reason"] = reason;
+            return CreditRequestAsync("api/v1/credits/consume", body, apiKey);
+        }
+
+        // Backend/dedicated server only. Never put a grant key in a game export.
+        public Task<CreditResult> GrantCreditsAsync(string licenseKey,long amount,string idempotencyKey,string apiKey,string reason=null)
+        {
+            if(InvalidGrantKey(apiKey))return Task.FromResult(CreditResult.Failure("invalid_request"));
+            var body=new Dictionary<string,object>{{"licenseKey",licenseKey},{"amount",amount},{"idempotencyKey",idempotencyKey}};if(reason!=null)body["reason"]=reason;
+            return CreditRequestAsync("api/v1/credits/grant",body,apiKey);
+        }
+        public Task<CreditResult> ReverseCreditGrantAsync(string licenseKey,string idempotencyKey,string apiKey) => InvalidGrantKey(apiKey)?Task.FromResult(CreditResult.Failure("invalid_request")):CreditRequestAsync("api/v1/credits/grant/reverse",new Dictionary<string,object>{{"licenseKey",licenseKey},{"idempotencyKey",idempotencyKey}},apiKey);
+        private static bool InvalidGrantKey(string key) => string.IsNullOrWhiteSpace(key)||key.Contains("\r")||key.Contains("\n");
+        public async Task<TopUpReferenceResult> CreateTopUpReferenceAsync(string licenseKey,string apiKey)
+        {
+            if(InvalidGrantKey(apiKey))return new TopUpReferenceResult{ErrorCode="invalid_request"};
+            try{
+                if(!(_transport is IPermitCoreHeaderTransport headers))return new TopUpReferenceResult{ErrorCode="transport_headers_unsupported"};
+                var response=await headers.PostWithHeadersAsync(_baseUrl+"/api/v1/credits/topup-reference",Json.Serialize(new Dictionary<string,object>{{"licenseKey",licenseKey}}),_timeoutSeconds,new Dictionary<string,string>{{"X-Api-Key",apiKey}});
+                var data=Json.Parse(response.Body) as Dictionary<string,object>;
+                if(!response.Success||response.StatusCode<200||response.StatusCode>=300)return new TopUpReferenceResult{ErrorCode=data!=null&&data.TryGetValue("errorCode",out var error)&&error is string?(string)error:response.StatusCode>=300&&response.StatusCode<500?"http_error":"request_failed"};
+                if(data==null||!data.TryGetValue("reference",out var raw)||!(raw is string reference)||!System.Text.RegularExpressions.Regex.IsMatch(reference,"^pctu_[a-f0-9]{64}$")||!data.TryGetValue("expiresAt",out var expiry)||!(expiry is string expires))return new TopUpReferenceResult{ErrorCode="invalid_response"};
+                return new TopUpReferenceResult{Reference=reference,ExpiresAt=expires};
+            }catch{return new TopUpReferenceResult{ErrorCode="request_failed"};}
+        }
+
+        private async Task<CreditResult> CreditRequestAsync(string path, Dictionary<string, object> body, string apiKey)
+        {
+            try
+            {
+                TransportResponse response;
+                if (body == null) response = await GetAsync(path);
+                else if (_transport is IPermitCoreHeaderTransport headers)
+                    response = await headers.PostWithHeadersAsync(_baseUrl + "/" + path, Json.Serialize(body), _timeoutSeconds,
+                        new Dictionary<string, string> { ["X-Api-Key"] = apiKey });
+                else return CreditResult.Failure("transport_headers_unsupported");
+                var data = Json.Parse(response.Body) as Dictionary<string, object>;
+                if (!response.Success || response.StatusCode < 200 || response.StatusCode >= 300)
+                    return CreditResult.Failure(data != null && data.TryGetValue("errorCode", out var error) && error is string ? (string)error : response.StatusCode >= 300 && response.StatusCode < 500 ? "http_error" : "request_failed");
+                if (data == null || !data.TryGetValue("allowed", out var allowed) || !(allowed is bool)) return CreditResult.Failure("invalid_response");
+                var exact = new Dictionary<string, long>();
+                foreach (var field in new[] { "remaining", "allowanceRemaining", "topUpRemaining" })
+                {
+                    if (!data.TryGetValue(field, out var number) || !(number is double) || !CreditInteger(response.Body, field, out var value))
+                        return CreditResult.Failure("invalid_response");
+                    exact[field] = value;
+                }
+                return new CreditResult { Allowed = (bool)allowed, Remaining = exact["remaining"],
+                    AllowanceRemaining = exact["allowanceRemaining"], TopUpRemaining = exact["topUpRemaining"],
+                    PeriodEndsAt = data.TryGetValue("periodEndsAt", out var end) ? end as string : null,
+                    Replayed = data.TryGetValue("replayed", out var replay) && replay is bool flag && flag,
+                    ErrorCode = data.TryGetValue("errorCode", out var code) ? code as string : null };
+            }
+            catch { return CreditResult.Failure("request_failed"); }
+        }
+
+        private static bool CreditInteger(string json, string field, out long value)
+        {
+            value = 0; var count = 0;
+            foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(json, "\"(remaining|allowanceRemaining|topUpRemaining)\"\\s*:\\s*(-?(?:0|[1-9][0-9]*))(?=\\s*[,}])"))
+            {
+                if (match.Groups[1].Value != field) continue;
+                count++;
+                if (!long.TryParse(match.Groups[2].Value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out value)) return false;
+            }
+            return count == 1;
+        }
+
         // ── Meter ────────────────────────────────────────────────────────────────────────────
 
         /// <summary>Records a usage event for metered billing. Returns true if the event was

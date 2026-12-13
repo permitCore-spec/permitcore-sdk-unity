@@ -2,6 +2,16 @@ using System.Collections.Generic;
 
 namespace PermitCore
 {
+    public sealed class CreditResult
+    {
+        public bool Allowed;
+        public long Remaining, AllowanceRemaining, TopUpRemaining;
+        public string PeriodEndsAt;
+        public bool Replayed;
+        public string ErrorCode;
+        internal static CreditResult Failure(string code) => new CreditResult { ErrorCode = code };
+    }
+
     /// <summary>
     /// Returned by Validate and Activate. Never null — a network failure or a rejected key both
     /// come back as a LicenseResult with IsValid == false, so callers only need one branch.

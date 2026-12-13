@@ -18,6 +18,14 @@ namespace PermitCore
         Task<TransportResponse> PostAsync(string url, string jsonBody, int timeoutSeconds);
     }
 
+    // Optional capability: existing custom transports remain source-compatible and fail closed
+    // on privileged operations until they explicitly implement request-local headers.
+    public interface IPermitCoreHeaderTransport : IPermitCoreTransport
+    {
+        Task<TransportResponse> PostWithHeadersAsync(string url, string jsonBody, int timeoutSeconds,
+            System.Collections.Generic.IReadOnlyDictionary<string, string> headers);
+    }
+
     public readonly struct TransportResponse
     {
         public readonly bool Success; // false on network/body failure; StatusCode preserves any received headers

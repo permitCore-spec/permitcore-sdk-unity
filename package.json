@@ -1,6 +1,6 @@
 {
   "name": "com.permitcore.sdk",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "displayName": "PermitCore License SDK",
   "description": "Official PermitCore client for Unity \u2014 validate, activate, meter, and floating-checkout license keys, with offline grace caching and signed offline activation tokens. Zero external package dependencies.",
   "unity": "2021.2",
@@ -19,6 +19,6 @@
     "drm",
     "activation"
   ],
-  "documentationUrl": "https://permitcore.dev/docs/sdks/unity",
+  "documentationUrl": "https://permitcore.dev/docs/getting-started",
   "changelogUrl": "https://permitcore.dev/docs/sdks/unity"
 }

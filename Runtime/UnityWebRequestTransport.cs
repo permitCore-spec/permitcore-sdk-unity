@@ -10,7 +10,7 @@ using UnityEngine.Networking;
 
 namespace PermitCore
 {
-    public sealed class UnityWebRequestTransport : IPermitCoreTransport
+    public sealed class UnityWebRequestTransport : IPermitCoreHeaderTransport
     {
         public Task<TransportResponse> GetAsync(string url, int timeoutSeconds)
         {
@@ -25,6 +25,17 @@ namespace PermitCore
             req.uploadHandler = new UploadHandlerRaw(bodyBytes);
             req.downloadHandler = new DownloadHandlerBuffer();
             req.SetRequestHeader("Content-Type", "application/json");
+            return SendAsync(req, timeoutSeconds);
+        }
+
+        public Task<TransportResponse> PostWithHeadersAsync(string url, string jsonBody, int timeoutSeconds,
+            System.Collections.Generic.IReadOnlyDictionary<string, string> headers)
+        {
+            var req = new UnityWebRequest(url, "POST");
+            req.uploadHandler = new UploadHandlerRaw(System.Text.Encoding.UTF8.GetBytes(jsonBody ?? string.Empty));
+            req.downloadHandler = new DownloadHandlerBuffer();
+            req.SetRequestHeader("Content-Type", "application/json");
+            foreach (var item in headers) req.SetRequestHeader(item.Key, item.Value);
             return SendAsync(req, timeoutSeconds);
         }
 

@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <Compile Include="..\Runtime\Json.cs" Link="Runtime\Json.cs" />
+    <Compile Include="..\Runtime\TopUpReferenceResult.cs" Link="Runtime\TopUpReferenceResult.cs" />
     <Compile Include="..\Runtime\Models.cs" Link="Runtime\Models.cs" />
     <Compile Include="..\Runtime\OfflineVerification.cs" Link="Runtime\OfflineVerification.cs" />
     <Compile Include="..\Runtime\HardwareId.cs" Link="Runtime\HardwareId.cs" />
